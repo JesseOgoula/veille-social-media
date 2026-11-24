@@ -17,6 +17,7 @@ const Dashboard = () => {
   const [selectedSessionIndex, setSelectedSessionIndex] = useState(0);
   const [filterAccount, setFilterAccount] = useState('all');
   const [filterStatus, setFilterStatus] = useState('all'); // 'all', 'phase1', 'phase2'
+  const [showArchived, setShowArchived] = useState(false);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [confirmModal, setConfirmModal] = useState({ isOpen: false, message: '', action: null });
   const dropdownRef = useRef(null);
@@ -148,7 +149,7 @@ const Dashboard = () => {
   };
 
   const handleDeleteSession = () => {
-    confirmAction("Voulez-vous vraiment supprimer cette session de veille ?", async () => {
+    confirmAction("Voulez-vous vraiment supprimer cette session et toutes ses idées ?", async () => {
       const sessionToDelete = data.sessions[selectedSessionIndex];
       const sessionId = sessionToDelete.id || sessionToDelete.date;
       
@@ -157,6 +158,8 @@ const Dashboard = () => {
       setData(newData);
       setSelectedSessionIndex(0);
       
+      // Delete ideas first (cascade), then the session
+      await supabase.from('ideas').delete().eq('session_id', sessionId);
       await supabase.from('sessions').delete().eq('id', sessionId);
     });
   };
@@ -178,9 +181,32 @@ const Dashboard = () => {
     });
   };
 
+  const handleArchiveSession = () => {
+    const session = data.sessions[selectedSessionIndex];
+    const isCurrentlyArchived = session.is_archived;
+    const actionLabel = isCurrentlyArchived ? "désarchiver" : "archiver";
+    confirmAction(`Voulez-vous vraiment ${actionLabel} cette session de veille ?`, async () => {
+      const sessionId = session.id || session.date;
+      const newData = { ...data };
+      newData.sessions[selectedSessionIndex] = { 
+        ...newData.sessions[selectedSessionIndex], 
+        is_archived: !isCurrentlyArchived 
+      };
+      setData({ ...newData });
+      
+      await supabase.from('sessions').update({ is_archived: !isCurrentlyArchived }).eq('id', sessionId);
+    });
+  };
+
   const newsjackingTitle = currentSession?.newsjacking?.title 
     ? stripEmojis(currentSession.newsjacking.title)
     : "Aucune alerte prioritaire";
+
+  const visibleSessions = showArchived 
+    ? data.sessions 
+    : data.sessions.filter(s => !s.is_archived);
+  const archivedCount = data.sessions.filter(s => s.is_archived).length;
+  const isCurrentSessionArchived = currentSession?.is_archived;
 
   return (
     <div className="space-y-6 sm:space-y-8">
@@ -204,31 +230,70 @@ const Dashboard = () => {
             </button>
             
             {isDropdownOpen && (
-              <div className="absolute z-30 mt-1 w-full bg-white border border-[#E3E8E3] rounded-md shadow-lg max-h-64 overflow-y-auto">
-                {data.sessions.map((session, index) => (
-                  <div 
-                    key={index} 
-                    className={`px-4 py-2 text-xs sm:text-sm cursor-pointer transition-colors ${
-                      index === selectedSessionIndex 
-                        ? 'bg-[#0E3824] text-white font-semibold' 
-                        : 'text-[#0E3824] hover:bg-[#FAFBF9]'
-                    }`}
-                    onClick={() => {
-                      setSelectedSessionIndex(index);
-                      setIsDropdownOpen(false);
-                    }}
-                  >
-                    <div className="font-medium">{session.date}</div>
-                    {session.week_label && (
-                      <div className={`text-[11px] ${index === selectedSessionIndex ? 'text-white/80' : 'text-[#586A5F]'}`}>
-                        {stripEmojis(session.week_label)}
-                      </div>
-                    )}
+              <div className="absolute z-30 mt-1 w-full bg-white border border-[#E3E8E3] rounded-md shadow-lg max-h-72 overflow-y-auto">
+                {archivedCount > 0 && (
+                  <div className="px-4 py-2 border-b border-[#E3E8E3] flex items-center justify-between bg-[#FAFBF9]">
+                    <span className="text-[11px] font-medium text-[#586A5F]">{archivedCount} session{archivedCount > 1 ? 's' : ''} archivée{archivedCount > 1 ? 's' : ''}</span>
+                    <button 
+                      className="text-[11px] font-semibold text-[#0E3824] hover:underline cursor-pointer"
+                      onClick={(e) => { e.stopPropagation(); setShowArchived(!showArchived); }}
+                    >
+                      {showArchived ? 'Masquer les archives' : 'Afficher les archives'}
+                    </button>
                   </div>
-                ))}
+                )}
+                {visibleSessions.map((session) => {
+                  const originalIndex = data.sessions.findIndex(s => s.id === session.id);
+                  return (
+                    <div 
+                      key={session.id} 
+                      className={`px-4 py-2 text-xs sm:text-sm cursor-pointer transition-colors ${
+                        originalIndex === selectedSessionIndex 
+                          ? 'bg-[#0E3824] text-white font-semibold' 
+                          : session.is_archived 
+                            ? 'text-[#586A5F] bg-[#F7F9F7] hover:bg-[#EDF3EE]' 
+                            : 'text-[#0E3824] hover:bg-[#FAFBF9]'
+                      }`}
+                      onClick={() => {
+                        setSelectedSessionIndex(originalIndex);
+                        setIsDropdownOpen(false);
+                      }}
+                    >
+                      <div className="font-medium flex items-center gap-2">
+                        {session.date}
+                        {session.is_archived && (
+                          <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded ${
+                            originalIndex === selectedSessionIndex 
+                              ? 'bg-white/20 text-white' 
+                              : 'bg-[#E3E8E3] text-[#586A5F]'
+                          }`}>
+                            Archivée
+                          </span>
+                        )}
+                      </div>
+                      {session.week_label && (
+                        <div className={`text-[11px] ${originalIndex === selectedSessionIndex ? 'text-white/80' : 'text-[#586A5F]'}`}>
+                          {stripEmojis(session.week_label)}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
+
+          <button 
+            onClick={handleArchiveSession}
+            className={`text-xs font-medium px-2.5 py-1.5 rounded border transition-colors cursor-pointer whitespace-nowrap ${
+              isCurrentSessionArchived
+                ? 'text-[#0E3824] hover:text-white bg-[#EDF3EE] border-[#C2CFC4] hover:bg-[#0E3824] hover:border-[#0E3824]'
+                : 'text-[#586A5F] hover:text-[#0E3824] bg-[#FAFBF9] border-[#E3E8E3] hover:border-[#0E3824]'
+            }`}
+            title={isCurrentSessionArchived ? "Désarchiver cette session" : "Archiver cette session"}
+          >
+            {isCurrentSessionArchived ? 'Désarchiver' : 'Archiver'}
+          </button>
 
           <button 
             onClick={handleDeleteSession}
