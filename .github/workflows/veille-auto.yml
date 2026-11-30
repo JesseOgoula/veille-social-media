@@ -11,9 +11,17 @@ on:
         required: false
         default: 'false'
       gemini_model:
-        description: 'Modèle Gemini optionnel (laisser vide pour le défaut)'
+        description: 'Modèle Gemini forcé (laisser vide pour Gemini 4 adaptatif)'
         required: false
         default: ''
+      search_thinking:
+        description: 'Niveau de réflexion pour la recherche web (LOW/MEDIUM/HIGH)'
+        required: false
+        default: 'LOW'
+      synthesis_thinking:
+        description: 'Niveau de réflexion pour la synthèse éditoriale (LOW/MEDIUM/HIGH)'
+        required: false
+        default: 'HIGH'
 
 permissions:
   contents: read
@@ -43,5 +51,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
           GEMINI_MODEL: ${{ inputs.gemini_model || vars.GEMINI_MODEL || '' }}
+          GEMINI_SEARCH_THINKING: ${{ inputs.search_thinking || vars.GEMINI_SEARCH_THINKING || 'LOW' }}
+          GEMINI_SYNTHESIS_THINKING: ${{ inputs.synthesis_thinking || vars.GEMINI_SYNTHESIS_THINKING || 'HIGH' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: npm run veille:auto

@@ -34,10 +34,19 @@ const SUPABASE_URL = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL |
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
 const DRY_RUN = String(process.env.DRY_RUN || 'false').toLowerCase() === 'true';
 
-const DEFAULT_MODEL_CHAIN = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
-const MODEL_CHAIN = process.env.GEMINI_MODEL
-  ? [process.env.GEMINI_MODEL.trim(), ...DEFAULT_MODEL_CHAIN.filter((m) => m !== process.env.GEMINI_MODEL.trim())]
-  : DEFAULT_MODEL_CHAIN;
+const DEFAULT_SEARCH_CHAIN = ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-argon', 'gemini-2.5-flash'];
+const DEFAULT_SYNTHESIS_CHAIN = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-2.5-pro'];
+
+function buildModelChain(overrideEnv, defaults) {
+  const custom = (overrideEnv || process.env.GEMINI_MODEL || '').trim();
+  return custom ? [custom, ...defaults.filter((m) => m !== custom)] : defaults;
+}
+
+const SEARCH_MODEL_CHAIN = buildModelChain(process.env.GEMINI_SEARCH_MODEL, DEFAULT_SEARCH_CHAIN);
+const SYNTHESIS_MODEL_CHAIN = buildModelChain(process.env.GEMINI_SYNTHESIS_MODEL, DEFAULT_SYNTHESIS_CHAIN);
+
+const SEARCH_THINKING_LEVEL = (process.env.GEMINI_SEARCH_THINKING || 'LOW').trim().toUpperCase();
+const SYNTHESIS_THINKING_LEVEL = (process.env.GEMINI_SYNTHESIS_THINKING || 'HIGH').trim().toUpperCase();
 
 const PILLAR_LABELS = {
   'ia-appliquee': 'IA Appliquée pour Dirigeants',
@@ -110,52 +119,83 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   }
 }
 
-async function callGemini(payload, preferredModels = MODEL_CHAIN) {
+function extractCandidateText(data) {
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  return parts
+    .filter((p) => !p.thought)
+    .map((p) => p.text || '')
+    .join('\n')
+    .trim();
+}
+
+async function callGemini(payload, preferredModels = SYNTHESIS_MODEL_CHAIN, thinkingLevel = null) {
   let lastError = null;
   for (const model of preferredModels) {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        const res = await fetchWithTimeout(
-          endpoint,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-          },
-          90000
-        );
+    const isGemini4 = model.startsWith('gemini-4');
+    const thinkingCandidates = isGemini4 && thinkingLevel ? [thinkingLevel, null] : [null];
 
-        if (res.status === 404 || res.status === 400) {
-          const errText = await res.text();
-          lastError = new Error(`Model ${model} HTTP ${res.status}: ${errText.slice(0, 300)}`);
-          if (res.status === 404 || /not found|not supported|unknown model/i.test(errText)) {
-            break; // passer au modèle suivant
+    let moveNextModel = false;
+    for (const activeThinking of thinkingCandidates) {
+      if (moveNextModel) break;
+
+      const reqPayload = {
+        ...payload,
+        generationConfig: { ...(payload.generationConfig || {}) },
+      };
+      if (activeThinking) {
+        reqPayload.generationConfig.thinkingConfig = { thinkingLevel: activeThinking };
+      }
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const res = await fetchWithTimeout(
+            endpoint,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(reqPayload),
+            },
+            90000
+          );
+
+          if (res.status === 404 || res.status === 400) {
+            const errText = await res.text();
+            lastError = new Error(`Model ${model} HTTP ${res.status}: ${errText.slice(0, 300)}`);
+            if (activeThinking && /thinkingLevel|thinkingConfig/i.test(errText)) {
+              console.warn(`[Gemini] ${model} a rejeté thinkingLevel=${activeThinking}, nouvel essai sans thinkingConfig.`);
+              break; // essayer activeThinking = null sur ce même modèle
+            }
+            if (res.status === 404 || /not found|not supported|unknown model/i.test(errText)) {
+              moveNextModel = true;
+              break;
+            }
+            throw lastError;
           }
-          throw lastError;
-        }
 
-        if (res.status === 429 || res.status >= 500) {
-          const errText = await res.text();
-          lastError = new Error(`Model ${model} HTTP ${res.status}: ${errText.slice(0, 300)}`);
+          if (res.status === 429 || res.status >= 500) {
+            const errText = await res.text();
+            lastError = new Error(`Model ${model} HTTP ${res.status}: ${errText.slice(0, 300)}`);
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 3000 * attempt));
+              continue;
+            }
+            moveNextModel = true;
+            break;
+          }
+
+          if (!res.ok) {
+            const errText = await res.text();
+            throw new Error(`Model ${model} HTTP ${res.status}: ${errText.slice(0, 300)}`);
+          }
+
+          const data = await res.json();
+          return { model, thinkingLevel: activeThinking || 'default', data };
+        } catch (err) {
+          lastError = err;
           if (attempt < 2) {
-            await new Promise((r) => setTimeout(r, 3000 * attempt));
-            continue;
+            await new Promise((r) => setTimeout(r, 2000));
           }
-          break;
-        }
-
-        if (!res.ok) {
-          const errText = await res.text();
-          throw new Error(`Model ${model} HTTP ${res.status}: ${errText.slice(0, 300)}`);
-        }
-
-        const data = await res.json();
-        return { model, data };
-      } catch (err) {
-        lastError = err;
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 2000));
         }
       }
     }
@@ -164,17 +204,18 @@ async function callGemini(payload, preferredModels = MODEL_CHAIN) {
 }
 
 async function runGroundedSearch(clusterName, promptText) {
-  console.log(`[Search] Lancement cluster : ${clusterName}`);
+  console.log(`[Search] Lancement cluster : ${clusterName} (réflexion cible: ${SEARCH_THINKING_LEVEL})`);
   const payload = {
     contents: [{ role: 'user', parts: [{ text: promptText }] }],
     tools: [{ google_search: {} }],
     generationConfig: {
       temperature: 0.2,
+      maxOutputTokens: 16384,
     },
   };
-  const { model, data } = await callGemini(payload);
+  const { model, thinkingLevel, data } = await callGemini(payload, SEARCH_MODEL_CHAIN, SEARCH_THINKING_LEVEL);
   const candidate = data?.candidates?.[0];
-  const text = (candidate?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
+  const text = extractCandidateText(data);
   const chunks = candidate?.groundingMetadata?.groundingChunks || [];
   const rawSources = [];
   for (const c of chunks) {
@@ -186,8 +227,8 @@ async function runGroundedSearch(clusterName, promptText) {
       });
     }
   }
-  console.log(`[Search] ${clusterName} (${model}) -> ${rawSources.length} sources brutes, ${text.length} caractères.`);
-  return { clusterName, text, rawSources };
+  console.log(`[Search] ${clusterName} (${model} | thinking=${thinkingLevel}) -> ${rawSources.length} sources brutes, ${text.length} caractères.`);
+  return { clusterName, model, thinkingLevel, text, rawSources };
 }
 
 const HEADERS = {
@@ -477,7 +518,7 @@ function findForbiddenTerms(payloadObj) {
   return FORBIDDEN_TERMS.filter((term) => serialized.includes(term));
 }
 
-async function writeGithubSummary(sessionData, items) {
+async function writeGithubSummary(sessionData, items, modelsInfo = '') {
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
   if (!summaryPath) return;
 
@@ -491,6 +532,7 @@ async function writeGithubSummary(sessionData, items) {
     '',
     `- **Session ID** : \`${sessionData.id}\``,
     `- **Mode** : ${DRY_RUN ? 'DRY RUN (aucune écriture Supabase)' : 'Production (inséré dans Supabase)'}`,
+    ...(modelsInfo ? [`- **Modèles Gemini** : ${modelsInfo}`] : []),
     `- **Volume** : ${items.length} sujets (${newsCount} actualités, ${contentCount} idées de fond)`,
     `- **Comptes** : ${jesseCount} Jesse Ogoula / ${ibogaCount} Iboga Lab`,
     `- **Dashboard** : https://jesseogoula.github.io/veille-social-media/`,
@@ -574,10 +616,12 @@ async function main() {
   }
 
   // Phase D : Synthèse éditoriale structurée JSON
-  console.log('[Phase D] Génération structurée de la veille par Gemini...');
+  console.log(`[Phase D] Génération structurée de la veille par Gemini (réflexion cible: ${SYNTHESIS_THINKING_LEVEL})...`);
   const profileContext = readContextFile('profile_context.md');
 
   let parsedOutput = null;
+  let synthesisModelUsed = '';
+  let synthesisThinkingUsed = '';
   let extraWarning = '';
 
   for (let pass = 1; pass <= 2; pass++) {
@@ -594,12 +638,15 @@ async function main() {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       generationConfig: {
         temperature: 0.35,
+        maxOutputTokens: 32768,
         responseMimeType: 'application/json',
       },
     };
 
-    const { model, data } = await callGemini(payload);
-    const rawText = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+    const { model, thinkingLevel, data } = await callGemini(payload, SYNTHESIS_MODEL_CHAIN, SYNTHESIS_THINKING_LEVEL);
+    synthesisModelUsed = model;
+    synthesisThinkingUsed = thinkingLevel;
+    const rawText = extractCandidateText(data);
     let jsonObj;
     try {
       jsonObj = JSON.parse(rawText);
@@ -610,7 +657,7 @@ async function main() {
 
     const candidateResult = normalizeAndValidateOutput(jsonObj, timeInfo.sessionId, verifiedCatalog);
     const forbidden = findForbiddenTerms(candidateResult);
-    console.log(`[Phase D] Passe ${pass} (${model}) -> ${candidateResult.items.length} items valides, termes interdits: ${forbidden.length}`);
+    console.log(`[Phase D] Passe ${pass} (${model} | thinking=${thinkingLevel}) -> ${candidateResult.items.length} items valides, termes interdits: ${forbidden.length}`);
 
     if (forbidden.length > 0 && pass === 1) {
       extraWarning = `Ta précédente génération contenait des termes interdits (${forbidden.join(', ')}). Supprime absolument toute référence à la logistique, aux entrepôts, aux conteneurs ou à DARON GROUP.`;
@@ -636,13 +683,14 @@ async function main() {
     },
   };
 
-  console.log(`[Phase E] Validation OK : ${parsedOutput.items.length} sujets prêts.`);
+  const modelsInfo = `Recherche: ${searchSummaryModels} | Synthèse: ${synthesisModelUsed} (${synthesisThinkingUsed})`;
+  console.log(`[Phase E] Validation OK : ${parsedOutput.items.length} sujets prêts. ${modelsInfo}`);
 
   if (DRY_RUN) {
     console.log('[DRY_RUN] Aperçu session :', JSON.stringify(sessionData, null, 2));
     console.log('[DRY_RUN] Titres générés :');
     parsedOutput.items.forEach((it, i) => console.log(`  ${i + 1}. [${it.type}|${it.account}|${it.funnel}] ${it.title} (${it.sources.length} sources)`));
-    await writeGithubSummary(sessionData, parsedOutput.items);
+    await writeGithubSummary(sessionData, parsedOutput.items, modelsInfo);
     return;
   }
 
@@ -671,7 +719,7 @@ async function main() {
   }
 
   console.log(`[Phase F] Succès ! Session ${sessionData.id} confirmée avec ${count} idées en base.`);
-  await writeGithubSummary(sessionData, parsedOutput.items);
+  await writeGithubSummary(sessionData, parsedOutput.items, modelsInfo);
 }
 
 main().catch((err) => {
