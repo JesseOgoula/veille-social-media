@@ -1,0 +1,47 @@
+name: Veille Stratégique Automatique (Tous les 2 jours)
+
+on:
+  schedule:
+    # Tous les 2 jours à 07h00 UTC = 08h00 heure du Gabon (Africa/Libreville, UTC+1)
+    - cron: '0 7 */2 * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Simulation sans écriture Supabase (true/false)'
+        required: false
+        default: 'false'
+      gemini_model:
+        description: 'Modèle Gemini optionnel (laisser vide pour le défaut)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  run-veille:
+    name: Exécuter Phase 1 Veille & Idéation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Configurer Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Installer les dépendances
+        run: npm ci
+
+      - name: Lancer la veille stratégique autonome
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          GEMINI_MODEL: ${{ inputs.gemini_model || vars.GEMINI_MODEL || '' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: npm run veille:auto
