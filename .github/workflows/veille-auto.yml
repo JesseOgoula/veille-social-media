@@ -1,9 +1,8 @@
 name: Veille Stratégique Automatique (Tous les 2 jours)
 
 on:
-  schedule:
-    # Tous les 2 jours à 07h00 UTC = 08h00 heure du Gabon (Africa/Libreville, UTC+1)
-    - cron: '0 7 */2 * *'
+  # Le cron automatique (tous les 2 jours à 08h00 WAT) tourne sur ogoulajesse/veille-auto-runner
+  # afin d'éviter le blocage de facturation du compte JesseOgoula.
   workflow_dispatch:
     inputs:
       dry_run:
